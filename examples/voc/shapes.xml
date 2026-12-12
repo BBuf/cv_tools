@@ -1,0 +1,15 @@
+<annotation>
+  <size><width>200</width><height>100</height></size>
+  <object><name>small</name><bndbox>
+    <xmin>5</xmin><ymin>15</ymin><xmax>25</xmax><ymax>25</ymax>
+  </bndbox></object>
+  <object><name>small</name><bndbox>
+    <xmin>20</xmin><ymin>25</ymin><xmax>50</xmax><ymax>40</ymax>
+  </bndbox></object>
+  <object><name>large</name><bndbox>
+    <xmin>30</xmin><ymin>35</ymin><xmax>130</xmax><ymax>60</ymax>
+  </bndbox></object>
+  <object><name>large</name><bndbox>
+    <xmin>50</xmin><ymin>15</ymin><xmax>170</xmax><ymax>45</ymax>
+  </bndbox></object>
+</annotation>
