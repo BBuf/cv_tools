@@ -1,107 +1,119 @@
-#coding=utf-8
+"""Cluster normalized VOC box dimensions with IoU distance and median updates."""
+
+import argparse
+from pathlib import Path
 import xml.etree.ElementTree as ET
+
 import numpy as np
 
- 
+
+def _sizes(values, name):
+    sizes = np.asarray(values, dtype=np.float64)
+    if sizes.ndim != 2 or sizes.shape[1] != 2 or not len(sizes):
+        raise ValueError(f"{name} must be a nonempty array of width/height pairs")
+    if not np.isfinite(sizes).all() or (sizes <= 0).any():
+        raise ValueError(f"{name} must have finite positive widths and heights")
+    return sizes
+
+
+def _overlap(boxes, clusters):
+    # Center the rectangles at the same point. Only their sizes matter.
+    widths = np.minimum(boxes[:, 0, None], clusters[:, 0])
+    heights = np.minimum(boxes[:, 1, None], clusters[:, 1])
+    intersection = widths * heights
+    union = boxes.prod(axis=1)[:, None] + clusters.prod(axis=1) - intersection
+    return intersection / union
+
+
 def iou(box, clusters):
-    """
-    计算一个ground truth边界盒和k个先验框(Anchor)的交并比(IOU)值。
-    参数box: 元组或者数据，代表ground truth的长宽。
-    参数clusters: 形如(k,2)的numpy数组，其中k是聚类Anchor框的个数
-    返回：ground truth和每个Anchor框的交并比。
-    """
-    x = np.minimum(clusters[:, 0], box[0])
-    y = np.minimum(clusters[:, 1], box[1])
-    if np.count_nonzero(x == 0) > 0 or np.count_nonzero(y == 0) > 0:
-        raise ValueError("Box has no area")
-    intersection = x * y
-    box_area = box[0] * box[1]
-    cluster_area = clusters[:, 0] * clusters[:, 1]
-    iou_ = intersection / (box_area + cluster_area - intersection)
-    return iou_
+    """Return shape IoU between one box and every anchor."""
+    return _overlap(_sizes([box], "box"), _sizes(clusters, "clusters"))[0]
 
 
 def avg_iou(boxes, clusters):
-    """
-    计算一个ground truth和k个Anchor的交并比的均值。
-    """
-    return np.mean([np.max(iou(boxes[i], clusters)) for i in range(boxes.shape[0])])
+    """Mean of the best anchor IoU for each annotated box."""
+    overlap = _overlap(_sizes(boxes, "boxes"), _sizes(clusters, "clusters"))
+    return overlap.max(axis=1).mean()
 
-def kmeans(boxes, k, dist=np.median):
-    """
-    利用IOU值进行K-means聚类
-    参数boxes: 形状为(r, 2)的ground truth框，其中r是ground truth的个数
-    参数k: Anchor的个数
-    参数dist: 距离函数
-    返回值：形状为(k, 2)的k个Anchor框
-    """
-    # 即是上面提到的r
-    rows = boxes.shape[0]
-    # 距离数组，计算每个ground truth和k个Anchor的距离
-    distances = np.empty((rows, k))
-    # 上一次每个ground truth"距离"最近的Anchor索引
-    last_clusters = np.zeros((rows,))
-    # 设置随机数种子
-    np.random.seed()
 
-    # 初始化聚类中心，k个簇，从r个ground truth随机选k个
-    clusters = boxes[np.random.choice(rows, k, replace=False)]
-    # 开始聚类
-    while True:
-        # 计算每个ground truth和k个Anchor的距离，用1-IOU(box,anchor)来计算
-        for row in range(rows):
-            distances[row] = 1 - iou(boxes[row], clusters)
-        # 对每个ground truth，选取距离最小的那个Anchor，并存下索引
-        nearest_clusters = np.argmin(distances, axis=1)
-        # 如果当前每个ground truth"距离"最近的Anchor索引和上一次一样，聚类结束
-        if (last_clusters == nearest_clusters).all():
-            break
-        # 更新簇中心为簇里面所有的ground truth框的均值
+def _assign(overlap):
+    labels = overlap.argmax(axis=1)
+    counts = np.bincount(labels, minlength=overlap.shape[1])
+    # If medians coincide, move a poorly represented box from a nonsingleton
+    # cluster. This avoids taking the median of an empty slice.
+    for empty in np.flatnonzero(counts == 0):
+        candidates = np.flatnonzero(counts[labels] > 1)
+        moved = candidates[overlap[candidates, labels[candidates]].argmin()]
+        counts[labels[moved]] -= 1
+        labels[moved] = empty
+        counts[empty] = 1
+    return labels
+
+
+def kmeans(boxes, k, dist=np.median, *, seed=0, max_iter=300):
+    """Assign with highest IoU, then update each center with dist(values, axis=0)."""
+    boxes = _sizes(boxes, "boxes")
+    unique = np.unique(boxes, axis=0)
+    if not 1 <= k <= len(unique):
+        raise ValueError(f"k must be between 1 and {len(unique)} distinct box sizes")
+    rng = np.random.default_rng(seed)
+    clusters = unique[rng.choice(len(unique), k, replace=False)]
+    previous = None
+    for _ in range(max_iter):
+        labels = _assign(_overlap(boxes, clusters))
+        if previous is not None and np.array_equal(previous, labels):
+            return clusters
         for cluster in range(k):
-            clusters[cluster] = dist(boxes[nearest_clusters == cluster], axis=0)
-        # 更新每个ground truth"距离"最近的Anchor索引
-        last_clusters = nearest_clusters
+            clusters[cluster] = dist(boxes[labels == cluster], axis=0)
+        previous = labels
+    raise RuntimeError(f"assignments did not stabilize within {max_iter} iterations")
 
-    return clusters
 
-# 加载自己的数据集，只需要所有labelimg标注出来的xml文件即可
 def load_dataset(path):
+    """Load LabelImg-style XML using the original xmax - xmin convention."""
     dataset = []
-    for xml_file in glob.glob("{}/*xml".format(path)):
-        tree = ET.parse(xml_file)
-        # 图片高度
-        height = int(tree.findtext("./size/height"))
-        # 图片宽度
-        width = int(tree.findtext("./size/width"))
-        
-        for obj in tree.iter("object"):
-            # 偏移量
-            xmin = int(obj.findtext("bndbox/xmin")) / width
-            ymin = int(obj.findtext("bndbox/ymin")) / height
-            xmax = int(obj.findtext("bndbox/xmax")) / width
-            ymax = int(obj.findtext("bndbox/ymax")) / height
-            xmin = np.float64(xmin)
-            ymin = np.float64(ymin)
-            xmax = np.float64(xmax)
-            ymax = np.float64(ymax)
-            if xmax == xmin or ymax == ymin:
-                print(xml_file)
-            # 将Anchor的长宽放入dateset，运行kmeans获得Anchor
-            dataset.append([xmax - xmin, ymax - ymin])
+    for xml_file in sorted(Path(path).glob("*.xml")):
+        try:
+            root = ET.parse(xml_file).getroot()
+            width = int(root.findtext("size/width"))
+            height = int(root.findtext("size/height"))
+            if width <= 0 or height <= 0:
+                raise ValueError("image dimensions must be positive")
+            for index, obj in enumerate(root.iter("object"), start=1):
+                xmin, ymin, xmax, ymax = (
+                    float(obj.findtext("bndbox/" + key))
+                    for key in ("xmin", "ymin", "xmax", "ymax")
+                )
+                if not (0 <= xmin < xmax <= width and 0 <= ymin < ymax <= height):
+                    raise ValueError(f"invalid box at object {index}")
+                dataset.append([(xmax - xmin) / width, (ymax - ymin) / height])
+        except (ET.ParseError, TypeError, ValueError) as error:
+            raise ValueError(f"{xml_file}: {error}") from error
+    if not dataset:
+        raise ValueError(f"{path}: no annotated boxes in *.xml files")
     return np.array(dataset)
- 
-if __name__ == '__main__':
-    
-    ANNOTATIONS_PATH = "F:\Annotations" #xml文件所在文件夹
-    CLUSTERS = 9 #聚类数量，anchor数量
-    INPUTDIM = 416 #输入网络大小
- 
-    data = load_dataset(ANNOTATIONS_PATH)
-    out = kmeans(data, k=CLUSTERS)
-    print('Boxes:')
-    print(np.array(out)*INPUTDIM)    
-    print("Accuracy: {:.2f}%".format(avg_iou(data, out) * 100))       
-    final_anchors = np.around(out[:, 0] / out[:, 1], decimals=2).tolist()
-    print("Before Sort Ratios:\n {}".format(final_anchors))
-    print("After Sort Ratios:\n {}".format(sorted(final_anchors)))
-    
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("annotations", type=Path, help="directory of VOC XML files")
+    parser.add_argument("-k", "--clusters", type=int, default=9)
+    parser.add_argument("--size", type=int, default=416, help="square input side in pixels")
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    if args.size <= 0:
+        parser.error("--size must be positive")
+    try:
+        data = load_dataset(args.annotations)
+        anchors = kmeans(data, args.clusters, seed=args.seed)
+    except (OSError, ValueError, RuntimeError) as error:
+        parser.error(str(error))
+    print(f"{len(data)} boxes, {len(anchors)} anchors at {args.size}x{args.size}")
+    print("width   height  w/h")
+    for w, h in anchors[np.argsort(anchors.prod(axis=1))] * args.size:
+        print(f"{w:7.2f} {h:7.2f} {w/h:.2f}")
+    print(f"Mean best IoU: {avg_iou(data, anchors):.4f}")
+
+
+if __name__ == "__main__":
+    main()
